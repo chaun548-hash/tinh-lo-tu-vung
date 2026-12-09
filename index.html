@@ -700,6 +700,44 @@ html.calm .cro-core .cc-ring{animation:none}
 <div class="modal bprof" id="bprof" role="dialog" aria-modal="true" aria-label="Hồ sơ nhân vật Bờm"><div class="card"></div></div>
 <div class="modal" id="modal"><div class="card"><p id="mText"></p><div class="row"><button class="btn red" id="mYes">Đồng ý</button><button class="btn" id="mNo">Huỷ</button></div></div></div>
 
+<script id="tlAssetLoader">
+/* Assets may be published as separate files or retained inside the uploaded original ZIP. */
+(function(){
+  let archivePromise=null;
+  const archives=['tinhlo-public-assets.zip','tinh-lo-tu-vung-web.zip','tinh-lo-tu-vung-doc-lap.zip'];
+  function parseZip(ab){
+    const v=new DataView(ab),b=new Uint8Array(ab),decoder=new TextDecoder();
+    let end=-1;for(let i=b.length-22;i>=Math.max(0,b.length-65557);i--){if(v.getUint32(i,true)===0x06054b50&&i+22+v.getUint16(i+20,true)===b.length){end=i;break}}
+    if(end<0)throw Error('Invalid ZIP directory');
+    let off=v.getUint32(end+16,true);const entries=new Map(),count=v.getUint16(end+10,true);
+    for(let j=0;j<count;j++){
+      if(v.getUint32(off,true)!==0x02014b50)throw Error('Invalid ZIP entry');
+      const n=v.getUint16(off+28,true),extra=v.getUint16(off+30,true),comment=v.getUint16(off+32,true),name=decoder.decode(b.subarray(off+46,off+46+n));
+      if(name==='words.json'||/^(audio|dict)\/[^/]+$/.test(name))entries.set(name,{method:v.getUint16(off+10,true),size:v.getUint32(off+20,true),length:v.getUint32(off+24,true),local:v.getUint32(off+42,true)});
+      off+=46+n+extra+comment;
+    }
+    if(!entries.has('words.json'))throw Error('Missing vocabulary in ZIP');
+    return async function read(path){
+      const e=entries.get(path);if(!e)throw Error('Asset not found: '+path);
+      if(v.getUint32(e.local,true)!==0x04034b50)throw Error('Invalid ZIP file header');
+      const start=e.local+30+v.getUint16(e.local+26,true)+v.getUint16(e.local+28,true),bytes=b.slice(start,start+e.size);
+      let out;if(e.method===0)out=bytes.buffer;else if(e.method===8)out=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();else throw Error('Unsupported ZIP compression');
+      if(out.byteLength!==e.length)throw Error('Truncated ZIP asset: '+path);
+      return out;
+    }
+  }
+  function archive(){
+    if(!archivePromise)archivePromise=(async()=>{for(const name of archives){try{const r=await fetch(new URL(name,document.baseURI),{cache:'force-cache'});if(r.ok)return parseZip(await r.arrayBuffer())}catch(e){console.warn('[Tinh Lo] Archive unavailable:',name,e.message)}}throw Error('Không tìm thấy gói tài nguyên Tinh Lộ')})().catch(e=>{archivePromise=null;throw e});
+    return archivePromise;
+  }
+  window.tlAssetFetch=async function(path){
+    try{const r=await fetch(new URL(path,document.baseURI));if(r.ok&&!/text\/html/i.test(r.headers.get('content-type')||''))return r}catch(e){}
+    const read=await archive(),data=await read(decodeURIComponent(path));
+    const type=path.endsWith('.json')?'application/json':path.endsWith('.ogg')?'audio/ogg':path.endsWith('.wav')?'audio/wav':path.endsWith('.mp3')?'audio/mpeg':'application/octet-stream';
+    return new Response(data,{status:200,headers:{'content-type':type}});
+  };
+})();
+</script>
 <script id="tlAudio">
 /* ---------- Celestial Soundscape: AudioManager (one instance, Web Audio API) ---------- */
 (function(){
@@ -758,7 +796,7 @@ const A={
     const p=(async()=>{
       for(const u of L.src){
         if(/\.ogg$/.test(u)&&!this._canOgg())continue;
-        try{const r=await fetch(u);if(!r.ok)continue;const ab=await r.arrayBuffer();if(ab.byteLength<64)continue;this.raw[n]={ab,u};return this.raw[n]}catch(e){}
+        try{const r=await window.tlAssetFetch(u);if(!r.ok)continue;const ab=await r.arrayBuffer();if(ab.byteLength<64)continue;this.raw[n]={ab,u};return this.raw[n]}catch(e){}
       }
       this.missing.add(n);console.info('[Tinh Lộ âm thanh] Không tìm thấy file:',L.src.join(' / '));return null;
     })();
@@ -2192,7 +2230,7 @@ function profileModal(create){
 }
 let PROF_ASKED=false;
 function ensureProfile(){if(PROF_ASKED||!W.length)return;if(!S.prof){PROF_ASKED=true;profileModal(true)}}
-const cloud=window.supabase?.createClient('https://fqmpbcjapsyjavapngum.supabase.co','sb_publishable_KjFGZ37PeyuFertI91jPXA_GlvLOU2q',{auth:{storageKey:'tinhlo-independent-auth-v1'}});
+let cloud=null;try{cloud=window.supabase?.createClient('https://fqmpbcjapsyjavapngum.supabase.co','sb_publishable_KjFGZ37PeyuFertI91jPXA_GlvLOU2q',{auth:{storageKey:'tinhlo-independent-auth-v1'}})||null}catch(e){console.warn('Supabase unavailable; offline study remains enabled',e)}
 let cloudReady=false;
 function adapter(uid){return {doc:key=>({get:async()=>{const {data,error}=await cloud.from('tinhlo_documents').select('body').eq('user_id',uid).eq('doc_key',key).maybeSingle();if(error)throw error;return {exists:!!data,data:()=>data?.body}},set:async body=>{const {error}=await cloud.from('tinhlo_documents').upsert({user_id:uid,doc_key:key,body,updated_at:new Date().toISOString()});if(error)throw error}})}}
 async function startAccount(){
@@ -2240,9 +2278,9 @@ async function syncSheet(manual){
 async function appendToSheet(){throw Error('Chỉ chủ Google Sheets được sửa kho từ chung')}
 /* ---------- dictionary: Princeton WordNet 3.0 (meanings) + CMU Pronouncing Dictionary (US IPA), shipped as dict/*.json ---------- */
 const DCT={idx:null,files:new Map(),ai:new Map()};
-async function dctIdx(){if(DCT.idx)return DCT.idx;if(!DCT.idxP)DCT.idxP=fetch('dict/idx.json').then(r=>r.json()).then(j=>DCT.idx=j).catch(e=>{DCT.idxP=null;throw e});return DCT.idxP}
+async function dctIdx(){if(DCT.idx)return DCT.idx;if(!DCT.idxP)DCT.idxP=window.tlAssetFetch('dict/idx.json').then(r=>r.json()).then(j=>DCT.idx=j).catch(e=>{DCT.idxP=null;throw e});return DCT.idxP}
 async function dctFile(key){const idx=await dctIdx();const c=key[0];if(!/[a-z]/.test(c))return null;const p=/[a-z]/.test(key[1]||'')?key.slice(0,2):c+'_';const f=idx[p];if(!f)return null;
-  if(!DCT.files.has(f))DCT.files.set(f,fetch('dict/'+encodeURIComponent(f)+'.json').then(r=>r.json()).catch(e=>{DCT.files.delete(f);throw e}));return DCT.files.get(f)}
+  if(!DCT.files.has(f))DCT.files.set(f,window.tlAssetFetch('dict/'+encodeURIComponent(f)+'.json').then(r=>r.json()).catch(e=>{DCT.files.delete(f);throw e}));return DCT.files.get(f)}
 const dkey=s=>wkey(s).replace(/[.,!?;:"()]/g,'').replace(/[’`]/g,"'");
 function dctForms(k){const f=[k];const add=x=>{if(x&&x.length>1&&!f.includes(x))f.push(x)};
   if(k.endsWith('ies'))add(k.slice(0,-3)+'y');if(k.endsWith('es'))add(k.slice(0,-2));if(k.endsWith('s'))add(k.slice(0,-1));
@@ -2372,7 +2410,7 @@ const V={home,flash,cloze,game,match,event:evnt,stats,dict};let prevV='';
 const NAVL=[['home','Nhà ga'],['flash','Thẻ từ'],['cloze','Đục lỗ'],['game','Bẻ ghi'],['match','Nối sao'],['event','Event'],['stats','Học lực'],['dict','Tra từ']];
 function land(k){if(calm()||!PL[k])return;const o=$('#land');o.innerHTML='<div class="rings"></div>'+planet(k,'active')+'<div class="t"></div>';o.querySelector('.t').textContent='Đang đáp xuống '+PL[k].n+'…';o.classList.remove('on');void o.offsetWidth;o.classList.add('on');clearTimeout(o._t);o._t=setTimeout(()=>o.classList.remove('on'),1050)}
 function sweep(){if(calm())return;const e=$('#sweep');e.classList.remove('go');void e.offsetWidth;e.classList.add('go')}
-function route(){if(!W.length)return;const v=(location.hash||'#home').slice(1);const k=V[v]?v:'home';document.querySelectorAll('.view').forEach(e=>e.classList.toggle('on',e.id==='v-'+k));document.querySelectorAll('#nav a').forEach(a=>{const on=a.dataset.v===k;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});hud();if(prevV&&prevV!==k){sweep();if(k!=='home')land(k)}prevV=k;V[k]();window.scrollTo(0,0)}
+function route(){if(!W.length)return;const v=(location.hash||'#home').slice(1);const k=V[v]?v:'home';document.querySelectorAll('.view').forEach(e=>e.classList.toggle('on',e.id==='v-'+k));document.querySelectorAll('#nav a').forEach(a=>{const on=a.dataset.v===k;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});hud();if(prevV&&prevV!==k){try{sweep();if(k!=='home')land(k)}catch(e){console.warn('Transition effect unavailable',e)}}prevV=k;try{V[k]()}catch(e){console.error('Tab '+k,e);toast('Tab chưa tải được đầy đủ. Hãy thử lại.')}window.scrollTo(0,0)}
 addEventListener('hashchange',route);
 try{if(localStorage.getItem('tinhlo-calm')==='1')document.documentElement.classList.add('calm')}catch(e){}
 $('#brand').insertAdjacentHTML('afterbegin',crest());
@@ -2388,7 +2426,12 @@ $('#bgB').innerHTML=`<svg viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid 
 $('#bgC svg').insertAdjacentHTML('beforeend',galaxy(1250,860,90,.4,-18,31,360)+galaxy(420,300,55,.5,30,17,240));
 window.__tl={calm,bomPng:'data:image/svg+xml;charset=utf-8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="-50 -50 100 100"><defs>'+document.querySelector('svg defs').innerHTML+'</defs>'+bomHead('happy')+'</svg>')};
 document.querySelectorAll('.pbanner').forEach(b=>{const k=b.dataset.p;b.innerHTML=planet(k,'active')+'<div><div class="k">'+(k==='stats'?'Bạn đang ở':'Đã đáp xuống')+'</div><div class="n"></div></div>';b.querySelector('.n').textContent=PL[k].n});
-fetch('words.json').then(r=>r.json()).then(d=>{W=d;NB=d.length;startAccount().catch(e=>{console.error(e);toast('Chưa kết nối được tài khoản');cloudReady=true;accountButton();ensureProfile()}).finally(()=>{rebuildW();route();accountButton();ensureProfile();syncSheet(false);setTimeout(()=>INIT_DONE=true,800);setInterval(()=>{if(!document.hidden)syncSheet(false)},300000)})}).catch(e=>{console.error(e);$('#dlgTx').textContent='Không tải được kho từ. Thử tải lại trang nhé.'});
+window.tlAssetFetch('words.json').then(r=>r.json()).then(async d=>{
+  if(!Array.isArray(d)||!d.length||d.some((w,i)=>!w||typeof w.w!=='string'||w.id!==i))throw Error('Invalid vocabulary data');
+  W=d;NB=d.length;rebuildW();route();accountButton();ensureProfile();
+  try{await startAccount();rebuildW();route()}catch(e){console.error(e);toast('Chưa kết nối được tài khoản; vẫn có thể học ngoại tuyến');cloudReady=true;accountButton()}
+  syncSheet(false);setTimeout(()=>INIT_DONE=true,800);setInterval(()=>{if(!document.hidden)syncSheet(false)},300000)
+}).catch(e=>{console.error(e);$('#dlgTx').textContent='Không tải được kho từ. Hãy kiểm tra gói tài nguyên và tải lại trang.';const v=$('#v-home');if(v){const note=document.createElement('div');note.className='card';note.style.cssText='margin:24px auto;max-width:680px';note.textContent='Chưa tải được kho từ vựng. Kiểm tra kết nối rồi tải lại trang.';const retry=document.createElement('button');retry.className='btn pri';retry.textContent='Tải lại';retry.onclick=()=>location.reload();note.append(' ',retry);v.prepend(note)}});
 {const h=document.querySelector('.hud');if(h){h.setAttribute('role','button');h.tabIndex=0;h.title='Hồ sơ của bạn';h.style.cursor='pointer';h.onclick=()=>profileModal(false);h.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();profileModal(false)}}}}
 
 }
