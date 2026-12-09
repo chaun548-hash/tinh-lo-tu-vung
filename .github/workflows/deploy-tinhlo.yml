@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - 'tinhlo-public-assets.zip'
+      - 'tinh-lo-tu-vung-web.zip'
+      - 'tinh-lo-tu-vung-doc-lap.zip'
       - 'index.html'
       - '.github/workflows/deploy-tinhlo.yml'
 permissions:
@@ -28,9 +30,10 @@ jobs:
           out.mkdir(exist_ok=True)
           shutil.copyfile('index.html', out / 'index.html')
           (out / '.nojekyll').touch()
-          archive = Path('tinhlo-public-assets.zip')
-          if not archive.is_file():
-              raise SystemExit('Upload tinhlo-public-assets.zip to the root of main before deployment.')
+          archive = next((Path(n) for n in ('tinhlo-public-assets.zip','tinh-lo-tu-vung-web.zip','tinh-lo-tu-vung-doc-lap.zip') if Path(n).is_file()), None)
+          if archive is None:
+              raise SystemExit('No Tinh Lo asset archive found in the root of main.')
+          print('Using original assets from', archive)
           with zipfile.ZipFile(archive) as z:
               if z.testzip() is not None:
                   raise SystemExit('Asset ZIP integrity check failed.')
@@ -38,8 +41,10 @@ jobs:
                   p = PurePosixPath(entry.filename)
                   if entry.is_dir():
                       continue
-                  if p.is_absolute() or '..' in p.parts or not (p == PurePosixPath('words.json') or (len(p.parts)==2 and p.parts[0] in ('audio','dict'))):
-                      raise SystemExit('Unexpected archive path: ' + entry.filename)
+                  if p.is_absolute() or '..' in p.parts:
+                      raise SystemExit('Unsafe archive path: ' + entry.filename)
+                  if not (p == PurePosixPath('words.json') or (len(p.parts)==2 and p.parts[0] in ('audio','dict'))):
+                      continue  # Never overwrite the updated HTML or publish private setup files.
                   dest = out.joinpath(*p.parts)
                   dest.parent.mkdir(parents=True, exist_ok=True)
                   dest.write_bytes(z.read(entry))
@@ -54,7 +59,8 @@ jobs:
           assert (out / 'dict/idx.json').is_file() and (out / 'dict/LICENSE.txt').is_file()
           for p in (out / 'dict').glob('*.json'):
               json.loads(p.read_text(encoding='utf-8'))
-          assert len(json.loads((out / 'words.json').read_text(encoding='utf-8'))) >= 1590
+          words = json.loads((out / 'words.json').read_text(encoding='utf-8'))
+          assert len(words) >= 1590 and all(w['id']==i for i,w in enumerate(words)), 'Invalid vocabulary IDs'
           print('Verified 20 audio files, 142 dictionary files and base vocabulary.')
           PY
       - uses: actions/configure-pages@v5
