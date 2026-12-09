@@ -1075,11 +1075,56 @@ if(!S)S=blank();
 const hot=window.claude&&window.claude.hot;
 if(hot&&hot.snapshot)hot.snapshot(()=>S);
 
-/* ---------- saving ---------- */
-let saveT=null,saving=false,again=false;
-function save(){S.ts=Date.now();try{localStorage.setItem(LS,JSON.stringify(S))}catch(e){}clearTimeout(saveT);saveT=setTimeout(push,900)}
-async function push(){if(!db)return;if(saving){again=true;return}saving=true;try{await db.doc(dpath('state/main')).set(JSON.parse(JSON.stringify(S)))}catch(e){if($('#syncNote'))$('#syncNote').textContent=' Chưa lưu được lên máy chủ, tiến độ vẫn giữ trên trình duyệt này.'}saving=false;if(again){again=false;push()}}
-function saveU(id){try{localStorage.setItem(LSU,JSON.stringify(U))}catch(e){}if(db)db.doc(dpath('used/w'+id)).set({s:U[id].slice(-12)}).catch(()=>{})}
+/* ---------- private account sync (revision-safe) ---------- */
+let saveT=null, saving=false, pendingPush=null, saveEpoch=0, syncMeta={rev:null,dirty:false,at:0}, syncConflict=null, remoteAhead=false, accountEmail='', recoveryRequested=false, syncBusy=false, accountBoot=false;
+const cloneState=x=>JSON.parse(JSON.stringify(x));
+function storeState(){try{localStorage.setItem(LS,JSON.stringify(S));localStorage.setItem(LSU,JSON.stringify(U));if(UID)localStorage.setItem(LS+':sync',JSON.stringify(syncMeta))}catch(e){console.warn('Local save failed',e)}}
+function syncStatus(){
+ if(!UID)return 'Khách · chỉ lưu trên thiết bị';
+ if(syncConflict)return 'Xung đột · cần chọn bản dữ liệu';
+ if(remoteAhead)return 'Có bản mới từ thiết bị khác';
+ if(saving)return 'Đang đồng bộ…';
+ if(syncMeta.dirty)return 'Chưa đồng bộ · đã lưu trên máy';
+ if(syncBusy)return 'Đang kiểm tra…';
+ return syncMeta.at?'Đã đồng bộ '+new Date(syncMeta.at).toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'}):'Đã đăng nhập · chưa lưu dữ liệu';
+}
+function drawSyncStatus(){const t=syncStatus(),note=$('#syncNote'),b=$('#tlAccount'),m=$('#tlSyncStatus');if(note)note.textContent=' '+t;if(b){b.textContent=UID?'Tài khoản · '+(syncConflict?'Xung đột':syncMeta.dirty?'Chờ lưu':remoteAhead?'Có bản mới':saving?'Đang lưu':syncMeta.at?'Đã lưu':'Đã đăng nhập'):'Đăng nhập';b.title=t;}if(m)m.textContent=t}
+function save(){S.ts=Date.now();S.used=U;saveEpoch++;if(UID)syncMeta.dirty=true;storeState();drawSyncStatus();clearTimeout(saveT);if(UID&&!syncConflict)saveT=setTimeout(()=>push(),900)}
+async function fetchPrivate(){const {data,error}=await cloud.from('tinhlo_documents').select('body,revision,updated_at').eq('user_id',UID).eq('doc_key',dpath('state/main')).maybeSingle();if(error)throw error;return data}
+function backupLocal(){try{localStorage.setItem(LS+':backup',JSON.stringify({savedAt:new Date().toISOString(),body:S,used:U,meta:syncMeta}))}catch(e){console.warn('Backup failed',e)}}
+function acceptRemote(row){if(!row||!row.body)throw Error('Không tìm thấy bản dữ liệu');if(syncMeta.dirty)backupLocal();S=Object.assign(blank(),row.body);S.uid=UID;U=S.used&&typeof S.used==='object'?S.used:{};syncMeta={rev:Number(row.revision),dirty:false,at:Date.parse(row.updated_at)||Date.now()};syncConflict=null;remoteAhead=false;storeState();rebuildW();drawSyncStatus()}
+function setConflict(row){backupLocal();syncConflict=row||{missing:true};remoteAhead=false;drawSyncStatus()}
+async function writePrivate(expected,body){
+ const row={user_id:UID,doc_key:dpath('state/main'),body};
+ if(expected==null){const {data,error}=await cloud.from('tinhlo_documents').insert(row).select('revision,updated_at').single();if(error){if(error.code==='23505')return null;throw error}return data}
+ const {data,error}=await cloud.from('tinhlo_documents').update({body}).eq('user_id',UID).eq('doc_key',row.doc_key).eq('revision',expected).select('revision,updated_at').maybeSingle();if(error)throw error;return data;
+}
+async function push(){
+ if(!UID||!cloud||!db||syncConflict)return !UID;
+ if(pendingPush)return pendingPush;
+ if(!syncMeta.dirty)return true;
+ clearTimeout(saveT);saving=true;drawSyncStatus();
+ pendingPush=(async()=>{try{
+   while(syncMeta.dirty&&!syncConflict){const epoch=saveEpoch,body=cloneState(S);body.used=cloneState(U);const result=await writePrivate(syncMeta.rev,body);
+    if(!result){setConflict(await fetchPrivate());return false}
+    syncMeta.rev=Number(result.revision);syncMeta.at=Date.parse(result.updated_at)||Date.now();syncMeta.dirty=saveEpoch!==epoch;storeState();
+   }return !syncMeta.dirty&&!syncConflict;
+ }catch(e){console.warn('Account sync pending',e);syncMeta.dirty=true;storeState();return false}
+ finally{saving=false;pendingPush=null;drawSyncStatus()}})();
+ return pendingPush;
+}
+async function pullPrivate(manual=false){
+ if(!UID||!cloud||!db||syncBusy||syncConflict)return false;
+ if(syncMeta.dirty){const ok=await push();if(!ok)return false}
+ syncBusy=true;drawSyncStatus();try{const row=await fetchPrivate();if(!row)return true;
+   if(Number(row.revision)===syncMeta.rev){syncMeta.at=Date.parse(row.updated_at)||syncMeta.at;return true}
+   if(syncMeta.dirty){setConflict(row);return false}
+   const active=(location.hash||'#home').slice(1),editing=!!document.querySelector('dialog[open],#bprof[style*="flex"]')||/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName||'');
+   if(!manual&&(editing||!['home','stats'].includes(active))){remoteAhead=true;return false}
+   acceptRemote(row);route();if(manual)toast('Đã khôi phục bản mới nhất');return true
+ }catch(e){console.warn('Could not restore account',e);return false}finally{syncBusy=false;drawSyncStatus()}
+}
+function saveU(id){U[id]=(U[id]||[]).slice(-12);save()}
 function toast(t){const e=$('#toast');e.textContent=t;e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',2200)}
 function ask(t){return new Promise(r=>{$('#mText').textContent=t;$('#modal').style.display='flex';$('#mYes').onclick=()=>{$('#modal').style.display='none';r(true)};$('#mNo').onclick=()=>{$('#modal').style.display='none';r(false)}})}
 
@@ -2071,13 +2116,13 @@ function evnt(){
   const ev=eventTopic(),P=PROMPTS[ev.p];
   if(r.wr){showGrade(r.wr,P);return}
   const vocab=shuffle(W.filter(w=>w.s==='P'&&w.p===P[0])).slice(0,6);
-  const draft=(()=>{try{return localStorage.getItem('tinhlo-draft-'+wkKey())||''}catch(e){return''}})();
+  const draft=S.drafts?.[wkKey()]??(!UID?(()=>{try{return localStorage.getItem('tinhlo-draft-'+wkKey())||''}catch(e){return''}})():'');
   body.innerHTML=`<div class="hello"><div><h1>Event cuối tuần: ${esc(P[0])}</h1><div class="mute">Writing Task 2 · 40 phút · tối thiểu 250 từ · thưởng 150 XP</div></div><div class="row"><span class="disp" style="font-size:28px;color:var(--gold)" id="eTime">40:00</span><button class="btn" id="eStart">Bấm giờ</button></div></div>
   <div class="card"><p class="sent" style="margin-top:0">${esc(P[1])}</p>${vocab.length?`<p class="mute" style="margin-bottom:6px">Từ trong tài liệu của bạn nên thử dùng:</p><div class="chips">${vocab.map(v=>`<span class="chip" title="${esc(v.m)}">${esc(v.w)}</span>`).join('')}</div>`:''}
   <textarea id="eTxt" style="margin-top:14px" placeholder="Viết bài ở đây…">${esc(draft)}</textarea>
   <div class="row" style="justify-content:space-between;margin-top:10px"><span class="mute" id="eWc">0 từ</span><div class="row">${ev.reroll<1?'<button class="btn" id="eRe">Đổi đề (1 lần)</button>':''}<button class="btn" id="eCopy">Sao chép bài</button><button class="btn pri" id="eSub">Nộp bài cho Claude chấm</button></div></div><div id="eMsg" style="margin-top:10px"></div></div>`;
   const ta=$('#eTxt'),wc=()=>{const n=(ta.value.match(/[A-Za-z'’-]+/g)||[]).length;$('#eWc').textContent=n+' từ';return n};wc();
-  ta.oninput=()=>{wc();try{localStorage.setItem('tinhlo-draft-'+wkKey(),ta.value)}catch(e){}};
+  ta.oninput=()=>{wc();S.drafts=S.drafts||{};S.drafts[wkKey()]=ta.value;save()};
   $('#eStart').onclick=()=>{if($('#eStart').disabled)return;$('#eStart').disabled=true;let left=2400;const el=$('#eTime');const iv=setInterval(()=>{left--;if(!document.body.contains(el)){clearInterval(iv);return}el.textContent=pad(Math.floor(left/60))+':'+pad(left%60);if(left<=0){clearInterval(iv);toast('Hết 40 phút!')}},1000)};
   if($('#eRe'))$('#eRe').onclick=()=>{ev.reroll=1;ev.p=(ev.p+1+Math.floor(Math.random()*(PROMPTS.length-1)))%PROMPTS.length;save();evnt()};
   $('#eCopy').onclick=()=>navigator.clipboard.writeText(P[1]+'\n\n'+ta.value).then(()=>toast('Đã sao chép')).catch(()=>toast('Không sao chép được'));
@@ -2219,12 +2264,12 @@ function profileModal(create){
     <p class="mute" style="margin:12px 0 6px">Chọn bạn đồng hành</p>
     <div class="ocgrid" role="radiogroup" aria-label="Bạn đồng hành">${Object.entries(OCS).map(([k,o])=>`<button type="button" class="occ${k===pick?' on':''}" role="radio" aria-checked="${k===pick}" data-k="${k}">${ocSvg(k,'happy')}<b>${esc(o.n)}</b><span>${esc(o.r)}</span></button>`).join('')}</div>
     <div class="ocprev"><div class="mute">Biểu cảm của ${esc(OCS[pick].n)}</div><div class="bfaces">${[['happy','Vui vẻ'],['cheer','Động viên'],['wow','Bất ngờ'],['party','Chúc mừng']].map(([e,n])=>`<figure>${ocSvg(pick,e)}<figcaption>${n}</figcaption></figure>`).join('')}</div></div>
-    <div class="row" style="margin-top:14px"><button class="btn pri" id="pfOk" type="button">${create?'Bắt đầu hành trình':'Lưu hồ sơ'}</button>${create?'<button class="btn" id="pfLater" type="button">Để sau</button>':''}</div>`;
+    <div class="row" style="margin-top:14px"><button class="btn pri" id="pfOk" type="button">${create?'Bắt đầu hành trình':'Lưu hồ sơ'}</button>${create?'<button class="btn" id="pfLater" type="button">Để sau</button>':''}${create&&!UID?'<button class="btn" id="pfLogin" type="button">Đã có tài khoản? Đăng nhập</button>':''}</div>`;
     const n=$('#pfN');n.value=nm;n.oninput=()=>nm=n.value;
     c.querySelectorAll('.occ').forEach(b=>b.onclick=()=>{pick=b.dataset.k;draw();const q=c.querySelector(`.occ[data-k="${pick}"]`);if(q)q.focus()});
     $('#pfOk').onclick=()=>{S.prof=Object.assign({},S.prof||{},{name:nm.trim().slice(0,24)||'Bạn',oc:pick,at:(S.prof&&S.prof.at)||today()});save();close();hud();route()};
     const l=$('#pfLater');if(l)l.onclick=()=>{S.prof={name:'Bạn',oc:'bom',at:today()};save();close();hud()};
-    const x=$('#bpX');if(x)x.onclick=close};
+    const x=$('#bpX');if(x)x.onclick=close;const lg=$('#pfLogin');if(lg)lg.onclick=()=>{close();accountDialog()}};
   const close=()=>{el.style.display='none';document.removeEventListener('keydown',esc_)};const esc_=e=>{if(e.key==='Escape'&&!create)close()};
   draw();el.style.display='flex';el.onclick=e=>{if(e.target===el&&!create)close()};document.addEventListener('keydown',esc_);setTimeout(()=>{const n=$('#pfN');if(n)n.focus()},40);
 }
@@ -2232,19 +2277,41 @@ let PROF_ASKED=false;
 function ensureProfile(){if(PROF_ASKED||!W.length)return;if(!S.prof){PROF_ASKED=true;profileModal(true)}}
 let cloud=null;try{cloud=window.supabase?.createClient('https://fqmpbcjapsyjavapngum.supabase.co','sb_publishable_KjFGZ37PeyuFertI91jPXA_GlvLOU2q',{auth:{storageKey:'tinhlo-independent-auth-v1'}})||null}catch(e){console.warn('Supabase unavailable; offline study remains enabled',e)}
 let cloudReady=false;
+const AUTH_RETURN='https://chaun548-hash.github.io/tinh-lo-tu-vung/';
 function adapter(uid){return {doc:key=>({get:async()=>{const {data,error}=await cloud.from('tinhlo_documents').select('body').eq('user_id',uid).eq('doc_key',key).maybeSingle();if(error)throw error;return {exists:!!data,data:()=>data?.body}},set:async body=>{const {error}=await cloud.from('tinhlo_documents').upsert({user_id:uid,doc_key:key,body,updated_at:new Date().toISOString()});if(error)throw error}})}}
+function loadAccountCache(uid){LS='tinhlo-independent-v1:'+uid;LSU='tinhlo-independent-used-v1:'+uid;S=blank();U={};syncMeta={rev:null,dirty:false,at:0};try{const saved=JSON.parse(localStorage.getItem(LS)||'null');if(saved)S=Object.assign(blank(),saved);U=S.used||JSON.parse(localStorage.getItem(LSU)||'{}')||{};const m=JSON.parse(localStorage.getItem(LS+':sync')||'null');if(m)syncMeta={...syncMeta,...m}}catch(e){console.warn('Local account cache unavailable',e)}S.uid=uid}
 async function startAccount(){
- if(!cloud){cloudReady=true;ensureProfile();return}
+ if(!cloud){cloudReady=true;return}
+ cloud.auth.onAuthStateChange((event,session)=>{if(event==='PASSWORD_RECOVERY'){recoveryRequested=true;if(accountBoot)setTimeout(passwordDialog,0)}if(accountBoot&&event!=='INITIAL_SESSION'&&event!=='TOKEN_REFRESHED'&&event!=='PASSWORD_RECOVERY'&&(session?.user?.id||null)!==UID)setTimeout(()=>location.reload(),0)});
  const {data:{session},error}=await cloud.auth.getSession();if(error)throw error;
- if(session){UID=session.user.id;LS='tinhlo-independent-v1:'+UID;LSU='tinhlo-independent-used-v1:'+UID;S=blank();U={};try{S=JSON.parse(localStorage.getItem(LS))||S;U=JSON.parse(localStorage.getItem(LSU))||{}}catch(e){}
- db=adapter(UID);const remote=await db.doc(dpath('state/main')).get();if(remote.exists&&(remote.data().ts||0)>=(S.ts||0))S=Object.assign(blank(),remote.data());S.uid=UID;
- rebuildW();
- if(S.ts)push();}
- cloudReady=true;accountButton();ensureProfile();
+ if(session){UID=session.user.id;accountEmail=session.user.email||'';loadAccountCache(UID);db=adapter(UID);
+   try{const row=await fetchPrivate();if(row){if(syncMeta.dirty&&syncMeta.rev!==Number(row.revision))setConflict(row);else if(!syncMeta.dirty){if(S.ts&&syncMeta.rev==null)backupLocal();acceptRemote(row)}}else if(syncMeta.rev!=null)setConflict(null);else if(S.ts){syncMeta.dirty=true;storeState()}}
+   catch(e){console.warn('Using private local cache',e);if(S.ts)syncMeta.dirty=true;storeState()}
+ }
+ cloudReady=true;
 }
-function accountButton(){const n=$('#nav');let b=$('#tlAccount');if(!b){b=document.createElement('button');b.id='tlAccount';b.className='btn';n.append(b)}b.textContent=UID?'Tài khoản':'Đăng nhập';b.onclick=accountDialog;}
-async function accountDialog(){if(!cloud){toast('Không tải được dịch vụ đăng nhập');return}if(UID){const action=prompt('Nhập 1 để đăng xuất, 2 để cập nhật kho từ chung.');if(action==='1'){await push();const {error}=await cloud.auth.signOut();if(error){toast(error.message);return}location.reload()}else if(action==='2')await syncSheet(true);return}
- const modal=document.createElement('dialog');modal.style.cssText='background:#121733;color:#fff;border:1px solid #E8C98A;border-radius:16px;padding:24px;max-width:90vw';modal.innerHTML='<form><h2>Tài khoản Tinh Lộ</h2><label>Email <input type="email" required name="email" autocomplete="email"></label><br><label>Mật khẩu <input type="password" required minlength="6" name="password" autocomplete="current-password"></label><p><button class="btn pri" value="login">Đăng nhập</button> <button class="btn" value="signup">Đăng ký</button> <button type="button" class="btn" id="tlClose">Đóng</button></p><div role="status"></div></form>';document.body.append(modal);modal.showModal();modal.querySelector('#tlClose').onclick=()=>modal.close();modal.addEventListener('close',()=>modal.remove());modal.querySelector('form').onsubmit=async e=>{e.preventDefault();const f=e.currentTarget,mode=e.submitter.value;const args={email:f.email.value,password:f.password.value};const r=mode==='signup'?await cloud.auth.signUp(args):await cloud.auth.signInWithPassword(args);if(r.error){modal.querySelector('[role=status]').textContent=r.error.message;return}if(r.data.session)location.reload();else modal.querySelector('[role=status]').textContent='Kiểm tra email để xác nhận tài khoản.'};}
+function accountButton(){const n=$('#nav');let b=$('#tlAccount');if(!b){b=document.createElement('button');b.id='tlAccount';b.className='btn';b.type='button';n.append(b)}b.onclick=accountDialog;drawSyncStatus()}
+function makeAccountDialog(html){const previous=$('#tlAccountDialog');if(previous){previous.close();previous.remove()}const d=document.createElement('dialog');d.id='tlAccountDialog';d.style.cssText='background:#121733;color:#fff;border:1px solid #E8C98A;border-radius:16px;padding:24px;width:min(440px,90vw);max-height:85vh;overflow:auto';d.innerHTML=html;document.body.append(d);d.addEventListener('close',()=>d.remove());d.querySelector('[data-close]')?.addEventListener('click',()=>d.close());d.showModal();return d}
+function passwordDialog(){if(!cloud)return;const d=makeAccountDialog('<form><h2>Đặt lại mật khẩu</h2><label>Mật khẩu mới<input name="password" type="password" minlength="8" required autocomplete="new-password" style="display:block;width:100%;margin:8px 0 16px"></label><div class="row"><button class="btn pri">Lưu mật khẩu</button><button class="btn" type="button" data-close>Đóng</button></div><p role="status"></p></form>');d.querySelector('form').onsubmit=async e=>{e.preventDefault();const st=d.querySelector('[role=status]');try{const {error}=await cloud.auth.updateUser({password:e.currentTarget.elements.password.value});if(error)throw error;recoveryRequested=false;st.textContent='Đã đổi mật khẩu.';setTimeout(()=>{d.close();location.href=AUTH_RETURN},800)}catch(err){st.textContent=err.message||'Không đổi được mật khẩu'}}}
+function guestSnapshot(){try{const g=JSON.parse(localStorage.getItem('tinhlo-v1')||'null');if(g&&(g.xp>0||Object.keys(g.srs||{}).length>0||(g.my||[]).length||(g.essays||[]).length))return g}catch(e){}return null}
+function downloadBackup(){let content;try{content=localStorage.getItem(LS+':backup')}catch(e){}if(!content)content=JSON.stringify({savedAt:new Date().toISOString(),body:S,used:U,meta:syncMeta});const url=URL.createObjectURL(new Blob([content],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download='tinhlo-tien-do-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
+async function accountDialog(){
+ if(!cloud){toast('Không tải được dịch vụ đăng nhập; bạn vẫn có thể học trên thiết bị này');return}
+ if(!accountBoot){toast('Đang khôi phục tài khoản…');return}
+ if(UID){const guest=guestSnapshot(),hasProgress=S.xp>0||(S.my||[]).length||(S.essays||[]).length||Object.values(S.days||{}).some(x=>x.ok||x.tot||x.flash||x.game||x.wr);
+ const d=makeAccountDialog('<h2>Tài khoản Tinh Lộ</h2><p id="tlEmail"></p><p role="status" id="tlSyncStatus"></p><p class="mute">Tiến độ, hồ sơ, XP, từ cá nhân và bản nháp được lưu riêng theo tài khoản.</p><div class="row" style="gap:8px"><button class="btn pri" id="tlSyncNow">Đồng bộ ngay</button><button class="btn" id="tlProfile">Hồ sơ</button><button class="btn" id="tlBackup">Tải bản sao</button></div><div id="tlConflict" style="margin-top:12px"></div>'+(guest&&!hasProgress?'<p><button class="btn" id="tlImport">Nhập tiến độ khách trên máy này</button></p>':'')+'<div class="row" style="margin-top:18px"><button class="btn" id="tlSignOut">Đăng xuất thiết bị này</button><button class="btn" data-close>Đóng</button></div>');
+ d.querySelector('#tlEmail').textContent=accountEmail;
+ function showConflict(){const el=d.querySelector('#tlConflict');el.replaceChildren();if(!syncConflict)return;const msg=document.createElement('p');msg.textContent='Hai thiết bị có phiên bản khác nhau. Bản cục bộ đã được giữ lại. Hãy chọn bản bạn muốn sử dụng, không tự ghi đè.';el.append(msg);const remote=document.createElement('button'),local=document.createElement('button');remote.className='btn pri';local.className='btn';remote.textContent='Dùng bản máy chủ';local.textContent='Giữ bản trên thiết bị này';el.append(remote,' ',local);remote.onclick=async()=>{try{const row=await fetchPrivate();if(!row){toast('Không có bản trên máy chủ');return}acceptRemote(row);showConflict();route();toast('Đã tải bản máy chủ')}catch(e){toast('Chưa kết nối được máy chủ')}};local.onclick=async()=>{if(!confirm('Dùng tiến độ của thiết bị này thay cho bản trên máy chủ? Bản máy chủ hiện tại sẽ bị thay thế.'))return;try{const row=await fetchPrivate();if(row){try{localStorage.setItem(LS+':remote-backup',JSON.stringify(row))}catch(e){}}syncMeta.rev=row?Number(row.revision):null;syncMeta.dirty=true;syncConflict=null;storeState();await push();showConflict();drawSyncStatus()}catch(e){toast('Chưa đồng bộ được')}}}
+ showConflict();drawSyncStatus();d.querySelector('#tlSyncNow').onclick=async()=>{if(syncConflict){showConflict();return}const b=d.querySelector('#tlSyncNow');b.disabled=true;const ok=await pullPrivate(true);b.disabled=false;showConflict();drawSyncStatus();if(ok)toast('Đã kiểm tra tiến độ trên máy chủ');else if(!syncConflict)toast('Chưa đồng bộ được; dữ liệu vẫn lưu trên máy')};
+ d.querySelector('#tlProfile').onclick=()=>{d.close();profileModal(false)};d.querySelector('#tlBackup').onclick=downloadBackup;
+ const imp=d.querySelector('#tlImport');if(imp)imp.onclick=async()=>{if(syncConflict)return;if(!confirm('Nhập tiến độ khách từ trình duyệt này vào tài khoản đang đăng nhập?'))return;backupLocal();S=Object.assign(blank(),cloneState(guest),{uid:UID});try{U=guest.used||JSON.parse(localStorage.getItem('tinhlo-used-v1')||'{}')}catch(e){U={}}S.used=U;rebuildW();save();await push();route();d.close()};
+ d.querySelector('#tlSignOut').onclick=async()=>{if(syncMeta.dirty||syncConflict){const ok=await push();if(!ok&&!confirm('Còn dữ liệu chưa đồng bộ. Dữ liệu được giữ riêng trên máy này. Vẫn đăng xuất?'))return}const {error}=await cloud.auth.signOut({scope:'local'});if(error){toast(error.message);return}location.reload()};return
+ }
+ const d=makeAccountDialog('<form><h2>Tài khoản Tinh Lộ</h2><p class="mute">Dùng cùng một email để tiếp tục học trên máy tính và điện thoại.</p><label>Email<input name="email" type="email" required autocomplete="email" style="display:block;width:100%;margin:6px 0 14px"></label><label>Mật khẩu<input name="password" type="password" required minlength="6" autocomplete="current-password" style="display:block;width:100%;margin:6px 0 14px"></label><div class="row"><button class="btn pri" value="login">Đăng nhập</button><button class="btn" value="signup">Đăng ký</button><button class="btn" type="button" id="tlReset">Quên mật khẩu</button><button class="btn" type="button" data-close>Đóng</button></div><p role="status"></p></form>');
+ const form=d.querySelector('form'),st=d.querySelector('[role=status]');let busy=false;
+ form.onsubmit=async e=>{e.preventDefault();if(busy)return;busy=true;const mode=e.submitter?.value||'login',args={email:form.elements.email.value.trim(),password:form.elements.password.value};st.textContent='Đang xác thực…';try{if(mode==='signup'&&args.password.length<8)throw Error('Mật khẩu mới cần ít nhất 8 ký tự.');const r=mode==='signup'?await cloud.auth.signUp({...args,options:{emailRedirectTo:AUTH_RETURN}}):await cloud.auth.signInWithPassword(args);if(r.error)throw r.error;if(r.data.session){location.href=AUTH_RETURN;location.reload()}else st.textContent='Kiểm tra hộp thư (kể cả Spam) để xác nhận email, rồi đăng nhập.'}catch(err){st.textContent=err.message||'Chưa xác thực được'}finally{busy=false}};
+ d.querySelector('#tlReset').onclick=async()=>{if(busy)return;const email=form.elements.email;if(!email.reportValidity())return;busy=true;try{const {error}=await cloud.auth.resetPasswordForEmail(email.value.trim(),{redirectTo:AUTH_RETURN});if(error)throw error;st.textContent='Nếu email đã đăng ký, hãy kiểm tra thư để đặt lại mật khẩu.'}catch(err){st.textContent=err.message||'Chưa gửi được email'}finally{busy=false}}
+}
 /* <<< profile */
 
 /* >>> vocab-sync */
@@ -2253,9 +2320,9 @@ async function accountDialog(){if(!cloud){toast('Không tải được dịch v�
    words.json stays the base list (ids 0..NB-1, unchanged). Words found in the sheet but not in the base list are kept in S.xw
    with ids NB, NB+1, ... in the order first seen, so progress (S.srs keyed by id) never shifts. */
 const SHEET_ID='1SB3KL1HHOHmidwXI7Y2BwnZjO-CmpIeKW1dMsN0_pTo',SHEET_TABS=[['1','Bảng tổng'],['2','Bảng tổng 2']];
-let NB=0,mcp=null,VX={state:'idle',at:0,msg:'',added:0,total:0};
+let NB=0,BASE_WORDS=[],mcp=null,VX={state:'idle',at:0,msg:'',added:0,total:0};
 const wkey=s=>String(s||'').toLowerCase().replace(/[’`]/g,"'").replace(/\s+/g,' ').trim();
-function rebuildW(){if(!NB)return;W.length=NB;W.forEach(w=>Object.assign(w,(S.sheetOverrides||{})[wkey(w.w)]||{}));(S.xw||[]).forEach((w,i)=>{w.id=NB+i;W[NB+i]=w});(S.my||[]).forEach((w,i)=>{w.id=PB+i;W[PB+i]=w})}
+function rebuildW(){if(!NB)return;W=BASE_WORDS.map(w=>({...w,...((S.sheetOverrides||{})[wkey(w.w)]||{})}));(S.xw||[]).forEach((w,i)=>{w.id=NB+i;W[NB+i]=w});(S.my||[]).forEach((w,i)=>{w.id=PB+i;W[PB+i]=w})}
 function wordIndex(){const m=new Map();W.forEach(w=>{const k=wkey(w.w);if(k&&!m.has(k))m.set(k,w)});return m}
 function rowToWord(r,s){const g=i=>String(r[i]??'').trim();const w=g(4);if(!w)return null;
   return{w,t:g(7),g:g(9),l:g(11),p:g(13),pr:g(15),m:g(17),d:g(20),e:g(28),s,n:g(36)}}
@@ -2410,7 +2477,7 @@ const V={home,flash,cloze,game,match,event:evnt,stats,dict};let prevV='';
 const NAVL=[['home','Nhà ga'],['flash','Thẻ từ'],['cloze','Đục lỗ'],['game','Bẻ ghi'],['match','Nối sao'],['event','Event'],['stats','Học lực'],['dict','Tra từ']];
 function land(k){if(calm()||!PL[k])return;const o=$('#land');o.innerHTML='<div class="rings"></div>'+planet(k,'active')+'<div class="t"></div>';o.querySelector('.t').textContent='Đang đáp xuống '+PL[k].n+'…';o.classList.remove('on');void o.offsetWidth;o.classList.add('on');clearTimeout(o._t);o._t=setTimeout(()=>o.classList.remove('on'),1050)}
 function sweep(){if(calm())return;const e=$('#sweep');e.classList.remove('go');void e.offsetWidth;e.classList.add('go')}
-function route(){if(!W.length)return;const v=(location.hash||'#home').slice(1);const k=V[v]?v:'home';document.querySelectorAll('.view').forEach(e=>e.classList.toggle('on',e.id==='v-'+k));document.querySelectorAll('#nav a').forEach(a=>{const on=a.dataset.v===k;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});hud();if(prevV&&prevV!==k){try{sweep();if(k!=='home')land(k)}catch(e){console.warn('Transition effect unavailable',e)}}prevV=k;try{V[k]()}catch(e){console.error('Tab '+k,e);toast('Tab chưa tải được đầy đủ. Hãy thử lại.')}window.scrollTo(0,0)}
+function route(){if(!accountBoot||!W.length)return;const v=(location.hash||'#home').slice(1);const k=V[v]?v:'home';document.querySelectorAll('.view').forEach(e=>e.classList.toggle('on',e.id==='v-'+k));document.querySelectorAll('#nav a').forEach(a=>{const on=a.dataset.v===k;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});hud();if(prevV&&prevV!==k){try{sweep();if(k!=='home')land(k)}catch(e){console.warn('Transition effect unavailable',e)}}prevV=k;try{V[k]()}catch(e){console.error('Tab '+k,e);toast('Tab chưa tải được đầy đủ. Hãy thử lại.')}window.scrollTo(0,0)}
 addEventListener('hashchange',route);
 try{if(localStorage.getItem('tinhlo-calm')==='1')document.documentElement.classList.add('calm')}catch(e){}
 $('#brand').insertAdjacentHTML('afterbegin',crest());
@@ -2428,9 +2495,11 @@ window.__tl={calm,bomPng:'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(
 document.querySelectorAll('.pbanner').forEach(b=>{const k=b.dataset.p;b.innerHTML=planet(k,'active')+'<div><div class="k">'+(k==='stats'?'Bạn đang ở':'Đã đáp xuống')+'</div><div class="n"></div></div>';b.querySelector('.n').textContent=PL[k].n});
 window.tlAssetFetch('words.json').then(r=>r.json()).then(async d=>{
   if(!Array.isArray(d)||!d.length||d.some((w,i)=>!w||typeof w.w!=='string'||w.id!==i))throw Error('Invalid vocabulary data');
-  W=d;NB=d.length;rebuildW();route();accountButton();ensureProfile();
-  try{await startAccount();rebuildW();route()}catch(e){console.error(e);toast('Chưa kết nối được tài khoản; vẫn có thể học ngoại tuyến');cloudReady=true;accountButton()}
-  syncSheet(false);setTimeout(()=>INIT_DONE=true,800);setInterval(()=>{if(!document.hidden)syncSheet(false)},300000)
+  BASE_WORDS=d.map(w=>({...w}));W=d;NB=d.length;
+  try{await startAccount()}catch(e){console.error(e);toast('Chưa kết nối được tài khoản; vẫn có thể học trên thiết bị');cloudReady=true}
+  rebuildW();accountBoot=true;route();accountButton();ensureProfile();if(syncMeta.dirty&&!syncConflict)push();if(recoveryRequested)passwordDialog();
+  syncSheet(false);setTimeout(()=>INIT_DONE=true,800);setInterval(()=>{if(!document.hidden)syncSheet(false)},300000);setInterval(()=>{if(!document.hidden&&UID)pullPrivate(false)},60000);
+  addEventListener('focus',()=>{if(UID)pullPrivate(false)});addEventListener('online',()=>{if(UID)pullPrivate(false)});document.addEventListener('visibilitychange',()=>{if(UID){if(document.hidden)push();else pullPrivate(false)}});
 }).catch(e=>{console.error(e);$('#dlgTx').textContent='Không tải được kho từ. Hãy kiểm tra gói tài nguyên và tải lại trang.';const v=$('#v-home');if(v){const note=document.createElement('div');note.className='card';note.style.cssText='margin:24px auto;max-width:680px';note.textContent='Chưa tải được kho từ vựng. Kiểm tra kết nối rồi tải lại trang.';const retry=document.createElement('button');retry.className='btn pri';retry.textContent='Tải lại';retry.onclick=()=>location.reload();note.append(' ',retry);v.prepend(note)}});
 {const h=document.querySelector('.hud');if(h){h.setAttribute('role','button');h.tabIndex=0;h.title='Hồ sơ của bạn';h.style.cursor='pointer';h.onclick=()=>profileModal(false);h.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();profileModal(false)}}}}
 
