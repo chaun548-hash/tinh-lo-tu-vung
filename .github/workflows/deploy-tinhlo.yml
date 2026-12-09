@@ -1,0 +1,73 @@
+name: Publish Tinh Lo with original assets
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'tinhlo-public-assets.zip'
+      - 'index.html'
+      - '.github/workflows/deploy-tinhlo.yml'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Extract and verify original audio, dictionary and vocabulary
+        run: |
+          python - <<'PY'
+          from pathlib import Path, PurePosixPath
+          import json, re, shutil, zipfile
+          out = Path('_site')
+          out.mkdir(exist_ok=True)
+          shutil.copyfile('index.html', out / 'index.html')
+          (out / '.nojekyll').touch()
+          archive = Path('tinhlo-public-assets.zip')
+          if not archive.is_file():
+              raise SystemExit('Upload tinhlo-public-assets.zip to the root of main before deployment.')
+          with zipfile.ZipFile(archive) as z:
+              if z.testzip() is not None:
+                  raise SystemExit('Asset ZIP integrity check failed.')
+              for entry in z.infolist():
+                  p = PurePosixPath(entry.filename)
+                  if entry.is_dir():
+                      continue
+                  if p.is_absolute() or '..' in p.parts or not (p == PurePosixPath('words.json') or (len(p.parts)==2 and p.parts[0] in ('audio','dict'))):
+                      raise SystemExit('Unexpected archive path: ' + entry.filename)
+                  dest = out.joinpath(*p.parts)
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(z.read(entry))
+          html = (out / 'index.html').read_text(encoding='utf-8')
+          assert 'fqmpbcjapsyjavapngum' in html and 'prxykmiehgoltmtpuode' not in html
+          audio = list((out / 'audio').glob('*'))
+          assert len(audio) == 20, 'Missing original audio assets'
+          for ref in re.findall(r"""['"](audio/[^'"]+\.(?:ogg|wav|mp3))['"]""", html):
+              assert (out/ref).is_file() and (out/ref).stat().st_size > 0, ref
+          dictionary = list((out / 'dict').glob('*'))
+          assert len(dictionary) == 142, 'Missing dictionary assets'
+          assert (out / 'dict/idx.json').is_file() and (out / 'dict/LICENSE.txt').is_file()
+          for p in (out / 'dict').glob('*.json'):
+              json.loads(p.read_text(encoding='utf-8'))
+          assert len(json.loads((out / 'words.json').read_text(encoding='utf-8'))) >= 1590
+          print('Verified 20 audio files, 142 dictionary files and base vocabulary.')
+          PY
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish website
+        id: deployment
+        uses: actions/deploy-pages@v4
